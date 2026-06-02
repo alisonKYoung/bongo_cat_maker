@@ -308,9 +308,9 @@ function NeuQuant(pixels, samplefac) {
   
   var pix = 0;
   for (var i = 0; i < samplepixels;) {
-    var b = (pixels[pix] & 0xFF) >> 3;
-    var g = (pixels[pix+1] & 0xFF) >> 3;
-    var r = (pixels[pix+2] & 0xFF) >> 3;
+    var r = pixels[pix] & 0xFF;
+    var g = pixels[pix+1] & 0xFF;
+    var b = pixels[pix+2] & 0xFF;
     var j = contest(b, g, r);
     altersingle(alpha, j, b, g, r);
     if (rad !== 0) alterneigh(rad, j, b, g, r);
@@ -327,16 +327,18 @@ function NeuQuant(pixels, samplefac) {
     }
   }
   
-  // Build colormap
+  // Build colormap: sort neurons by blue channel value, then output R,G,B
   var colormap = new Uint8Array(netsize * 3);
   var index = new Int32Array(netsize);
-  for (var i = 0; i < netsize; i++) index[Math.floor(network[i][0] + 0.5)] = i;
+  // Build sorted index by blue channel (network[][0])
+  for (var i = 0; i < netsize; i++) index[i] = i;
+  index.sort(function(a, b) { return network[a][0] - network[b][0]; });
   var k = 0;
-  for (var i = 0; i < 256; i++) {
+  for (var i = 0; i < netsize; i++) {
     var j = index[i];
-    colormap[k++] = Math.floor(network[j][2] * 8 + 0.5);
-    colormap[k++] = Math.floor(network[j][1] * 8 + 0.5);
-    colormap[k++] = Math.floor(network[j][0] * 8 + 0.5);
+    colormap[k++] = Math.min(255, Math.floor(network[j][2] + 0.5)); // R
+    colormap[k++] = Math.min(255, Math.floor(network[j][1] + 0.5)); // G
+    colormap[k++] = Math.min(255, Math.floor(network[j][0] + 0.5)); // B
   }
   
   this.getColormap = function() { return colormap; };
@@ -506,7 +508,7 @@ GIF.prototype.render = function() {
   var ba = new ByteArray(estSize);
 
   // Encode one frame at a time, yielding between frames so the browser stays responsive
-  function encodeNextFrame(fi, nq, lut) {
+  function encodeNextFrame(fi, paletteInfo) {
     if (fi >= frames.length) {
       ba.writeByte(0x3B); // GIF trailer
       var bytes = ba.toUint8Array();
@@ -520,24 +522,55 @@ GIF.prototype.render = function() {
     // Graphic control extension
     ba.writeByte(0x21); ba.writeByte(0xF9); ba.writeByte(4); ba.writeByte(0x08);
     ba.writeUint16(Math.floor(frame.delay/10)); ba.writeByte(0); ba.writeByte(0);
-    // Image descriptor - no local color table, reuse global palette for all frames
+    // Image descriptor
     ba.writeByte(0x2C); ba.writeUint16(0); ba.writeUint16(0);
     ba.writeUint16(width); ba.writeUint16(height); ba.writeByte(0x00);
-    // Map pixels using the global quantizer (nq) so indices match the global palette
+
     var indexed = new Uint8Array(width * height);
-    for (var pi = 0; pi < width * height; pi++) {
-      var r = pixels[pi*4], g = pixels[pi*4+1], b = pixels[pi*4+2];
-      var key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-      var v = lut[key];
-      if (v < 0) { v = nq.map(r, g, b); lut[key] = v; }
-      indexed[pi] = v;
+
+    if (paletteInfo.exact) {
+      // ≤256 unique colors: direct lookup, pixel-perfect, no dithering
+      var exactLut = paletteInfo.exactLut;
+      for (var pi = 0; pi < width * height; pi++) {
+        var r=pixels[pi*4], g=pixels[pi*4+1], b=pixels[pi*4+2];
+        indexed[pi] = exactLut[(r<<16)|(g<<8)|b] || 0;
+      }
+    } else {
+      // >256 unique colors: Floyd-Steinberg dithering with LUT-cached nq.map()
+      var nq=paletteInfo.nq, lut=paletteInfo.lut, colormap=paletteInfo.colormap;
+      var buf = new Int16Array(width * height * 3);
+      for (var pi = 0; pi < width * height; pi++) {
+        buf[pi*3]=pixels[pi*4]; buf[pi*3+1]=pixels[pi*4+1]; buf[pi*3+2]=pixels[pi*4+2];
+      }
+      for (var y = 0; y < height; y++) {
+        for (var x = 0; x < width; x++) {
+          var pi = y * width + x;
+          var r = Math.max(0, Math.min(255, buf[pi*3]));
+          var g = Math.max(0, Math.min(255, buf[pi*3+1]));
+          var b = Math.max(0, Math.min(255, buf[pi*3+2]));
+          var key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+          var v = lut[key];
+          if (v < 0) { v = nq.map(r, g, b); lut[key] = v; }
+          indexed[pi] = v;
+          var er=r-colormap[v*3], eg=g-colormap[v*3+1], eb=b-colormap[v*3+2];
+          if (x+1 < width) {
+            var ri=(pi+1)*3;
+            buf[ri]+=er*7>>4; buf[ri+1]+=eg*7>>4; buf[ri+2]+=eb*7>>4;
+          }
+          if (y+1 < height) {
+            var dn=(y+1)*width+x;
+            if (x-1>=0)    {var bl=(dn-1)*3; buf[bl]+=er*3>>4; buf[bl+1]+=eg*3>>4; buf[bl+2]+=eb*3>>4;}
+                            var bm=dn*3;      buf[bm]+=er*5>>4; buf[bm+1]+=eg*5>>4; buf[bm+2]+=eb*5>>4;
+            if (x+1<width) {var br=(dn+1)*3; buf[br]+=er  >>4; buf[br+1]+=eg  >>4; buf[br+2]+=eb  >>4;}
+          }
+        }
+      }
     }
+
     var enc = new LZWEncoder(width, height, indexed, 8);
     enc.encode(ba);
     self._emit('progress', 0.1 + 0.9 * (fi + 1) / frames.length);
-
-    // Yield to browser between frames
-    setTimeout(function() { encodeNextFrame(fi + 1, nq, lut); }, 0);
+    setTimeout(function() { encodeNextFrame(fi + 1, paletteInfo); }, 0);
   }
 
   // Kick off: quantize then start frame loop
@@ -546,8 +579,72 @@ GIF.prototype.render = function() {
       ba.writeBytes([0x47,0x49,0x46,0x38,0x39,0x61]);
       ba.writeUint16(width); ba.writeUint16(height);
 
-      var nq = new NeuQuant(frames[0].data, 10); // samplefac=10: faster quantize
-      var colormap = nq.getColormap();
+      // Count every unique RGB color across all frames.
+      // If <=256, use them as an exact palette — pixel-perfect, no dithering.
+      // If >256, fall back to NeuQuant on non-cat pixels + Floyd-Steinberg dithering.
+      var uniqueSet = {};
+      var uniqueList = []; // [r,g,b] entries in discovery order
+      var tooMany = false;
+      scanLoop: for (var fi2 = 0; fi2 < frames.length; fi2++) {
+        var fd2 = frames[fi2].data;
+        for (var pi2 = 0; pi2 < width * height; pi2++) {
+          var r2=fd2[pi2*4], g2=fd2[pi2*4+1], b2=fd2[pi2*4+2];
+          var ck = (r2<<16)|(g2<<8)|b2;
+          if (!uniqueSet[ck]) {
+            uniqueSet[ck] = true;
+            uniqueList.push(r2, g2, b2);
+            if (uniqueList.length > 256*3) { tooMany = true; break scanLoop; }
+          }
+        }
+      }
+
+      var colormap = new Uint8Array(256 * 3);
+      var paletteInfo;
+
+      if (!tooMany) {
+        // Build exact palette from unique colors + fill remainder with black
+        for (var ui = 0; ui < uniqueList.length; ui++) colormap[ui] = uniqueList[ui];
+        // Build reverse lookup for O(1) per-pixel mapping
+        var exactLut = {};
+        for (var ei = 0; ei < uniqueList.length / 3; ei++) {
+          var ek = (uniqueList[ei*3]<<16)|(uniqueList[ei*3+1]<<8)|uniqueList[ei*3+2];
+          exactLut[ek] = ei;
+        }
+        paletteInfo = { exact: true, exactLut: exactLut };
+      } else {
+        // Too many colors: train NeuQuant only on non-cat pixels so user image
+        // colors dominate the palette; force black+white slots for the cat.
+        var threshLo=30, threshHi=225, userCount=0;
+        for (var fi3=0; fi3<frames.length; fi3++) {
+          var fd3=frames[fi3].data;
+          for (var pi3=0; pi3<width*height; pi3++) {
+            var r3=fd3[pi3*4],g3=fd3[pi3*4+1],b3=fd3[pi3*4+2];
+            if (!(r3<threshLo&&g3<threshLo&&b3<threshLo)&&!(r3>threshHi&&g3>threshHi&&b3>threshHi)) userCount++;
+          }
+        }
+        var trainData;
+        if (userCount===0) {
+          var tot=frames.reduce(function(s,f){return s+f.data.length;},0);
+          trainData=new Uint8ClampedArray(tot); var o=0;
+          for (var fi4=0;fi4<frames.length;fi4++){trainData.set(frames[fi4].data,o);o+=frames[fi4].data.length;}
+        } else {
+          trainData=new Uint8ClampedArray(userCount*4); var ti=0;
+          for (var fi5=0;fi5<frames.length;fi5++) {
+            var fd5=frames[fi5].data;
+            for (var pi5=0;pi5<width*height;pi5++) {
+              var r5=fd5[pi5*4],g5=fd5[pi5*4+1],b5=fd5[pi5*4+2];
+              if (!(r5<threshLo&&g5<threshLo&&b5<threshLo)&&!(r5>threshHi&&g5>threshHi&&b5>threshHi))
+                {trainData[ti++]=r5;trainData[ti++]=g5;trainData[ti++]=b5;trainData[ti++]=255;}
+            }
+          }
+        }
+        var nq=new NeuQuant(trainData,1);
+        colormap=nq.getColormap();
+        colormap[0]=0;   colormap[1]=0;   colormap[2]=0;
+        colormap[3]=255; colormap[4]=255; colormap[5]=255;
+        paletteInfo = { exact: false, nq: nq, lut: new Int16Array(262144).fill(-1), colormap: colormap };
+      }
+
       ba.writeByte(0xF7); ba.writeByte(0); ba.writeByte(0);
       ba.writeBytes(colormap);
 
@@ -556,9 +653,8 @@ GIF.prototype.render = function() {
       ba.writeBytes([78,69,84,83,67,65,80,69,50,46,48]);
       ba.writeByte(3); ba.writeByte(1); ba.writeUint16(0); ba.writeByte(0);
 
-      var lut = new Int16Array(32768).fill(-1);
       self._emit('progress', 0.1);
-      encodeNextFrame(0, nq, lut);
+      encodeNextFrame(0, paletteInfo);
     } catch(err) {
       self._emit('error', err);
     }
